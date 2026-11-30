@@ -1,0 +1,233 @@
+// Modelo de dados do BotWpp.
+// Segue a UML de classes do Notion: Filial -> Depósito -> ItemEstoque -> Produto,
+// Cliente/Contato -> Carrinho, Pedido -> ItensPedido -> Pagamento.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// Filial: unidade comercial que atende pelo bot.
+model Branch {
+  id           String     @id @default(cuid())
+  name         String
+  /// Telefone do responsável (E.164 sem "+"), recebe avisos de pagamento.
+  managerPhone String?    @map("manager_phone")
+  /// Identificação comercial impressa no PDF.
+  legalName    String?    @map("legal_name")
+  document     String?
+  createdAt    DateTime   @default(now()) @map("created_at")
+  warehouse    Warehouse?
+  carts        Cart[]
+  orders       Order[]
+
+  @@map("branches")
+}
+
+/// Depósito: estoque físico de uma filial.
+model Warehouse {
+  id        String      @id @default(cuid())
+  name      String
+  branchId  String      @unique @map("branch_id")
+  branch    Branch      @relation(fields: [branchId], references: [id])
+  items     StockItem[]
+  payments  Payment[]
+
+  @@map("warehouses")
+}
+
+model Product {
+  id          String      @id @default(cuid())
+  /// Código curto que o cliente pode digitar (ex.: "P01").
+  code        String      @unique
+  name        String
+  description String?
+  priceCents  Int         @map("price_cents")
+  active      Boolean     @default(true)
+  /// Outros nomes usados para encontrar o produto (ex.: "refri", "coca").
+  aliases     String[]    @default([])
+  createdAt   DateTime    @default(now()) @map("created_at")
+  updatedAt   DateTime    @updatedAt @map("updated_at")
+  stock       StockItem[]
+  cartItems   CartItem[]
+  orderItems  OrderItem[]
+
+  @@map("products")
+}
+
+/// Saldo de um produto em um depósito. Disponível = quantity - reserved.
+model StockItem {
+  id          String    @id @default(cuid())
+  warehouseId String    @map("warehouse_id")
+  productId   String    @map("product_id")
+  quantity    Int       @default(0)
+  reserved    Int       @default(0)
+  warehouse   Warehouse @relation(fields: [warehouseId], references: [id])
+  product     Product   @relation(fields: [productId], references: [id])
+
+  @@unique([warehouseId, productId])
+  @@map("stock_items")
+}
+
+model Customer {
+  id        String   @id @default(cuid())
+  /// Telefone no formato do WhatsApp (somente dígitos, com DDI).
+  phone     String   @unique
+  name      String?
+  /// CPF ou CNPJ (somente dígitos), exigido pela Cora para emitir o Pix.
+  document  String?
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  cart      Cart?
+  orders    Order[]
+
+  @@map("customers")
+}
+
+enum ConversationState {
+  IDLE
+  AWAITING_DOCUMENT
+  AWAITING_CONFIRMATION
+}
+
+/// Carrinho em andamento + estado da conversa (BotContact na UML).
+model Cart {
+  id         String            @id @default(cuid())
+  customerId String            @unique @map("customer_id")
+  branchId   String            @map("branch_id")
+  state      ConversationState @default(IDLE)
+  updatedAt  DateTime          @updatedAt @map("updated_at")
+  customer   Customer          @relation(fields: [customerId], references: [id])
+  branch     Branch            @relation(fields: [branchId], references: [id])
+  items      CartItem[]
+
+  @@map("carts")
+}
+
+model CartItem {
+  id        String  @id @default(cuid())
+  cartId    String  @map("cart_id")
+  productId String  @map("product_id")
+  quantity  Int
+  cart      Cart    @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  product   Product @relation(fields: [productId], references: [id])
+
+  @@unique([cartId, productId])
+  @@map("cart_items")
+}
+
+enum OrderStatus {
+  RASCUNHO
+  AGUARDANDO_PAGAMENTO
+  PAGO
+  EM_PROCESSAMENTO
+  CONCLUIDO
+  CANCELADO
+  FALHA_PAGAMENTO
+}
+
+model Order {
+  id            String      @id @default(cuid())
+  number        Int         @unique @default(autoincrement())
+  customerId    String      @map("customer_id")
+  branchId      String      @map("branch_id")
+  status        OrderStatus @default(RASCUNHO)
+  subtotalCents Int         @map("subtotal_cents")
+  totalCents    Int         @map("total_cents")
+  /// Evita criar o mesmo pedido duas vezes a partir da mesma confirmação.
+  idempotencyKey String     @unique @map("idempotency_key")
+  pdfSentAt     DateTime?   @map("pdf_sent_at")
+  paidAt        DateTime?   @map("paid_at")
+  cancelledAt   DateTime?   @map("cancelled_at")
+  cancelReason  String?     @map("cancel_reason")
+  createdAt     DateTime    @default(now()) @map("created_at")
+  updatedAt     DateTime    @updatedAt @map("updated_at")
+  customer      Customer    @relation(fields: [customerId], references: [id])
+  branch        Branch      @relation(fields: [branchId], references: [id])
+  items         OrderItem[]
+  payment       Payment?
+
+  @@index([status])
+  @@map("orders")
+}
+
+model OrderItem {
+  id             String  @id @default(cuid())
+  orderId        String  @map("order_id")
+  productId      String  @map("product_id")
+  /// Cópia do nome e preço no momento da compra.
+  name           String
+  unitPriceCents Int     @map("unit_price_cents")
+  quantity       Int
+  totalCents     Int     @map("total_cents")
+  order          Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product        Product @relation(fields: [productId], references: [id])
+
+  @@map("order_items")
+}
+
+enum PaymentStatus {
+  PENDENTE
+  PAGO
+  CANCELADO
+  FALHOU
+  EXPIRADO
+}
+
+/// Cobrança Pix (BotPayment na UML). Guarda apenas identificadores e status.
+model Payment {
+  id               String        @id @default(cuid())
+  orderId          String        @unique @map("order_id")
+  warehouseId      String        @map("warehouse_id")
+  provider         String
+  providerChargeId String?       @unique @map("provider_charge_id")
+  idempotencyKey   String        @unique @map("idempotency_key")
+  status           PaymentStatus @default(PENDENTE)
+  amountCents      Int           @map("amount_cents")
+  pixCopyPaste     String?       @map("pix_copy_paste")
+  attempts         Int           @default(0)
+  lastError        String?       @map("last_error")
+  expiresAt        DateTime?     @map("expires_at")
+  pixSentAt        DateTime?     @map("pix_sent_at")
+  lastCheckedAt    DateTime?     @map("last_checked_at")
+  paidAt           DateTime?     @map("paid_at")
+  createdAt        DateTime      @default(now()) @map("created_at")
+  updatedAt        DateTime      @updatedAt @map("updated_at")
+  order            Order         @relation(fields: [orderId], references: [id])
+  warehouse        Warehouse     @relation(fields: [warehouseId], references: [id])
+
+  @@index([status])
+  @@map("payments")
+}
+
+enum EventStatus {
+  PENDING
+  PROCESSING
+  PROCESSED
+  FAILED
+}
+
+/// Eventos recebidos/enviados. O ID da Meta é único: webhooks repetidos não são processados duas vezes.
+model MessageEvent {
+  id                String      @id @default(cuid())
+  providerMessageId String      @unique @map("provider_message_id")
+  direction         String
+  phone             String
+  type              String
+  /// Texto (ou transcrição) — sem dados sensíveis de pagamento.
+  text              String?
+  mediaId           String?     @map("media_id")
+  contactName       String?     @map("contact_name")
+  status            EventStatus @default(PENDING)
+  attempts          Int         @default(0)
+  error             String?
+  createdAt         DateTime    @default(now()) @map("created_at")
+  processedAt       DateTime?   @map("processed_at")
+
+  @@index([status, createdAt])
+  @@map("message_events")
+}

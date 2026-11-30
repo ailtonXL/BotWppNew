@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BotWpp – Painel</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --text:#1d2330; --muted:#667085; --line:#e4e7ec; --accent:#128c4a; --danger:#c0362c; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#12151b; --card:#1b2029; --text:#e8eaef; --muted:#98a2b3; --line:#2c3340; --accent:#25b360; --danger:#f0675c; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; gap:16px; padding:12px 20px; background:var(--card); border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  header h1 { font-size:17px; margin:0; }
+  nav button { background:none; border:0; padding:8px 10px; color:var(--muted); cursor:pointer; font:inherit; border-radius:6px; }
+  nav button.active { color:var(--text); background:var(--bg); font-weight:600; }
+  main { max-width:1100px; margin:20px auto; padding:0 16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:16px; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:8px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:500; font-size:12px; text-transform:uppercase; letter-spacing:.03em; }
+  input, select, textarea { font:inherit; padding:7px 9px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--text); }
+  button.btn { font:inherit; padding:7px 12px; border-radius:6px; border:1px solid var(--line); background:var(--card); color:var(--text); cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button.danger { color:var(--danger); }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .muted { color:var(--muted); }
+  .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; background:var(--bg); border:1px solid var(--line); }
+  .stats { display:grid; grid-template-columns:repeat(auto-fill,minmax(160px,1fr)); gap:12px; }
+  .stat b { display:block; font-size:20px; }
+  .chat { height:380px; overflow:auto; background:var(--bg); border-radius:8px; padding:12px; display:flex; flex-direction:column; gap:8px; }
+  .msg { max-width:80%; padding:8px 10px; border-radius:10px; white-space:pre-wrap; word-break:break-word; }
+  .msg.me { align-self:flex-end; background:var(--accent); color:#fff; }
+  .msg.bot { align-self:flex-start; background:var(--card); border:1px solid var(--line); }
+  .hidden { display:none; }
+  .table-wrap { overflow-x:auto; }
+  #toast { position:fixed; bottom:16px; right:16px; background:var(--text); color:var(--bg); padding:10px 14px; border-radius:8px; display:none; max-width:90vw; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🛒 BotWpp</h1>
+  <nav id="tabs" class="row">
+    <button data-tab="orders" class="active">Pedidos</button>
+    <button data-tab="products">Catálogo e estoque</button>
+    <button data-tab="simulator">Simulador</button>
+    <button data-tab="settings">Configuração</button>
+  </nav>
+  <span class="muted" id="providers" style="margin-left:auto"></span>
+</header>
+
+<main>
+  <section id="login" class="card hidden">
+    <h3>Entrar</h3>
+    <p class="muted">Informe o token administrativo (variável ADMIN_TOKEN).</p>
+    <div class="row"><input id="token" type="password" placeholder="Token" style="min-width:260px"><button class="btn primary" id="loginBtn">Entrar</button></div>
+  </section>
+
+  <section id="tab-orders" class="hidden">
+    <div class="card stats" id="stats"></div>
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <h3 style="margin:0">Pedidos</h3>
+        <div class="row">
+          <select id="statusFilter">
+            <option value="">Todos</option>
+            <option>AGUARDANDO_PAGAMENTO</option><option>PAGO</option><option>EM_PROCESSAMENTO</option>
+            <option>CONCLUIDO</option><option>CANCELADO</option><option>FALHA_PAGAMENTO</option>
+          </select>
+          <button class="btn" id="reloadOrders">Atualizar</button>
+        </div>
+      </div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Nº</th><th>Data</th><th>Cliente</th><th>Itens</th><th>Total</th><th>Status</th><th>Ações</th></tr></thead>
+        <tbody id="orders"></tbody>
+      </table></div>
+    </div>
+  </section>
+
+  <section id="tab-products" class="hidden">
+    <div class="card">
+      <h3 style="margin-top:0">Novo produto</h3>
+      <form id="productForm" class="row">
+        <input name="code" placeholder="Código (P01)" required size="8">
+        <input name="name" placeholder="Nome" required>
+        <input name="price" placeholder="Preço (12,50)" required size="9">
+        <input name="stock" type="number" min="0" placeholder="Estoque" size="6">
+        <input name="aliases" placeholder="Apelidos (refri, coca)">
+        <input name="description" placeholder="Descrição">
+        <button class="btn primary">Adicionar</button>
+      </form>
+    </div>
+    <div class="card table-wrap">
+      <table>
+        <thead><tr><th>Código</th><th>Nome</th><th>Preço</th><th>Estoque</th><th>Reservado</th><th>Ativo</th><th></th></tr></thead>
+        <tbody id="products"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="tab-simulator" class="hidden">
+    <div class="card">
+      <h3 style="margin-top:0">Simular conversa</h3>
+      <p class="muted">Funciona com WHATSAPP_PROVIDER=fake. Use para testar o fluxo sem a Meta.</p>
+      <div class="row" style="margin-bottom:8px"><input id="simPhone" value="5511999990000" size="16"><input id="simName" value="Cliente Teste" size="16"></div>
+      <div class="chat" id="chat"></div>
+      <form id="simForm" class="row" style="margin-top:8px">
+        <input id="simText" placeholder="Ex.: quero 2 refrigerantes e 1 pizza" style="flex:1">
+        <button class="btn primary">Enviar</button>
+      </form>
+    </div>
+  </section>
+
+  <section id="tab-settings" class="hidden">
+    <div class="card">
+      <h3 style="margin-top:0">Filial</h3>
+      <form id="branchForm" style="display:grid; gap:8px; max-width:420px">
+        <label>Nome <input name="name"></label>
+        <label>Razão social (PDF) <input name="legalName"></label>
+        <label>CNPJ/CPF (PDF) <input name="document"></label>
+        <label>WhatsApp do responsável (avisos de pagamento) <input name="managerPhone" placeholder="5511999998888"></label>
+        <button class="btn primary">Salvar</button>
+      </form>
+    </div>
+    <div class="card">
+      <h3 style="margin-top:0">Mensagens com erro</h3>
+      <div class="table-wrap"><table><thead><tr><th>Data</th><th>Telefone</th><th>Texto</th><th>Erro</th><th></th></tr></thead><tbody id="events"></tbody></table></div>
+    </div>
+  </section>
+</main>
+<div id="toast"></div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const brl = (c) => (c / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+const LABEL = { AGUARDANDO_PAGAMENTO: 'Aguardando pagamento', PAGO: 'Pago', EM_PROCESSAMENTO: 'Em processamento', CONCLUIDO: 'Concluído', CANCELADO: 'Cancelado', FALHA_PAGAMENTO: 'Falha no pagamento', RASCUNHO: 'Rascunho' };
+let token = '';
+try { token = sessionStorage.getItem('botwpp-token') || ''; } catch {}
+let providers = {};
+
+function toast(msg) { const t = $('#toast'); t.textContent = msg; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => (t.style.display = 'none'), 3500); }
+
+async function api(path, opts = {}) {
+  const res = await fetch('/api/admin' + path, { ...opts, headers: { Authorization: 'Bearer ' + token, ...(opts.body ? { 'Content-Type': 'application/json' } : {}) } });
+  if (res.status === 401) { showLogin(); throw new Error('Não autorizado'); }
+  const data = res.headers.get('content-type')?.includes('json') ? await res.json() : res;
+  if (!res.ok) { const m = data.message || data.error || 'Erro'; toast(m); throw new Error(m); }
+  return data;
+}
+
+function showLogin() { $('#login').classList.remove('hidden'); document.querySelectorAll('[id^=tab-]').forEach((e) => e.classList.add('hidden')); }
+function showTab(name) {
+  $('#login').classList.add('hidden');
+  document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
+  document.querySelectorAll('[id^=tab-]').forEach((e) => e.classList.toggle('hidden', e.id !== 'tab-' + name));
+  ({ orders: loadOrders, products: loadProducts, settings: loadSettings, simulator: () => {} })[name]();
+}
+
+$('#loginBtn').onclick = async () => { token = $('#token').value.trim(); try { sessionStorage.setItem('botwpp-token', token); } catch {} await init(); };
+document.querySelectorAll('#tabs button').forEach((b) => (b.onclick = () => showTab(b.dataset.tab)));
+
+async function init() {
+  const s = await api('/summary');
+  providers = s.providers;
+  $('#providers').textContent = `WhatsApp: ${s.providers.whatsapp} · Pix: ${s.providers.pix} · IA: ${s.providers.ai ? 'on' : 'off'} · Áudio: ${s.providers.transcription ? 'on' : 'off'}`;
+  showTab('orders');
+}
+
+async function loadOrders() {
+  const s = await api('/summary');
+  const cards = s.orders.map((o) => `<div class="stat"><span class="muted">${LABEL[o.status] ?? o.status}</span><b>${o.count}</b><span class="muted">${brl(o.totalCents)}</span></div>`);
+  cards.push(`<div class="stat"><span class="muted">Mensagens na fila</span><b>${s.pendingEvents}</b><span class="muted">${s.failedEvents} com erro</span></div>`);
+  $('#stats').innerHTML = cards.join('');
+  const status = $('#statusFilter').value;
+  const orders = await api('/orders' + (status ? '?status=' + status : ''));
+  $('#orders').innerHTML = orders.map((o) => {
+    const actions = [];
+    actions.push(`<button class="btn" data-pdf="${o.id}">PDF</button>`);
+    if (o.status === 'AGUARDANDO_PAGAMENTO') {
+      actions.push(`<button class="btn" data-check="${o.id}">Consultar Pix</button>`);
+      if (providers.pix === 'fake') actions.push(`<button class="btn" data-pay="${o.id}">Simular pagamento</button>`);
+      actions.push(`<button class="btn danger" data-cancel="${o.id}">Cancelar</button>`);
+    }
+    if (o.status === 'PAGO') actions.push(`<button class="btn" data-status="EM_PROCESSAMENTO" data-id="${o.id}">Em processamento</button>`);
+    if (o.status === 'PAGO' || o.status === 'EM_PROCESSAMENTO') actions.push(`<button class="btn primary" data-status="CONCLUIDO" data-id="${o.id}">Concluir</button>`);
+    return `<tr><td>${o.number}</td><td>${new Date(o.createdAt).toLocaleString('pt-BR')}</td>
+      <td>${esc(o.customer.name || '')}<br><span class="muted">${esc(o.customer.phone)}</span></td>
+      <td>${o.items.map((i) => `${i.quantity}x ${esc(i.name)}`).join('<br>')}</td>
+      <td>${brl(o.totalCents)}</td><td><span class="pill">${LABEL[o.status] ?? o.status}</span>${o.payment?.lastError ? `<br><span class="muted">${esc(o.payment.lastError)}</span>` : ''}</td>
+      <td><div class="row">${actions.join('')}</div></td></tr>`;
+  }).join('') || '<tr><td colspan="7" class="muted">Nenhum pedido.</td></tr>';
+}
+$('#reloadOrders').onclick = loadOrders;
+$('#statusFilter').onchange = loadOrders;
+$('#orders').onclick = async (e) => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.pdf) { const res = await api(`/orders/${b.dataset.pdf}/pdf`); const url = URL.createObjectURL(await res.blob()); window.open(url, '_blank'); return; }
+  if (b.dataset.check) { const r = await api(`/orders/${b.dataset.check}/check-payment`, { method: 'POST', body: '{}' }); toast('Status: ' + r.status); }
+  if (b.dataset.pay) { const r = await api(`/simulate/pay/${b.dataset.pay}`, { method: 'POST', body: '{}' }); toast('Pagamento: ' + r.status); }
+  if (b.dataset.cancel) { const reason = prompt('Motivo do cancelamento (opcional):'); if (reason === null) return; await api(`/orders/${b.dataset.cancel}/cancel`, { method: 'POST', body: JSON.stringify({ reason }) }); toast('Pedido cancelado'); }
+  if (b.dataset.status) { await api(`/orders/${b.dataset.id}/status`, { method: 'POST', body: JSON.stringify({ status: b.dataset.status }) }); toast('Status atualizado'); }
+  loadOrders();
+};
+
+async function loadProducts() {
+  const products = await api('/products');
+  $('#products').innerHTML = products.map((p) => `<tr data-id="${p.id}">
+    <td>${esc(p.code)}</td><td>${esc(p.name)}<br><span class="muted">${esc((p.aliases || []).join(', '))}</span></td>
+    <td><input data-f="price" value="${(p.priceCents / 100).toFixed(2).replace('.', ',')}" size="7"></td>
+    <td><input data-f="stock" type="number" min="0" value="${p.quantity}" style="width:80px"></td>
+    <td>${p.reserved}</td>
+    <td><input data-f="active" type="checkbox" ${p.active ? 'checked' : ''}></td>
+    <td><button class="btn" data-save>Salvar</button></td></tr>`).join('') || '<tr><td colspan="7" class="muted">Nenhum produto.</td></tr>';
+}
+$('#products').onclick = async (e) => {
+  if (!e.target.matches('[data-save]')) return;
+  const tr = e.target.closest('tr');
+  const v = (f) => tr.querySelector(`[data-f=${f}]`);
+  await api('/products/' + tr.dataset.id, { method: 'PATCH', body: JSON.stringify({ price: v('price').value, stock: Number(v('stock').value), active: v('active').checked }) });
+  toast('Produto salvo'); loadProducts();
+};
+$('#productForm').onsubmit = async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  const body = { code: f.get('code'), name: f.get('name'), price: f.get('price'), stock: Number(f.get('stock') || 0), description: f.get('description') || null,
+    aliases: String(f.get('aliases') || '').split(',').map((s) => s.trim()).filter(Boolean) };
+  await api('/products', { method: 'POST', body: JSON.stringify(body) });
+  e.target.reset(); toast('Produto criado'); loadProducts();
+};
+
+function bubble(text, who) { const d = document.createElement('div'); d.className = 'msg ' + who; d.textContent = text; $('#chat').append(d); $('#chat').scrollTop = 1e9; }
+$('#simForm').onsubmit = async (e) => {
+  e.preventDefault();
+  const text = $('#simText').value.trim(); if (!text) return;
+  bubble(text, 'me'); $('#simText').value = '';
+  const r = await api('/simulate/message', { method: 'POST', body: JSON.stringify({ phone: $('#simPhone').value, name: $('#simName').value, text }) });
+  for (const m of r.replies) {
+    if (m.type === 'document') bubble(`📄 ${m.filename} – ${m.caption}`, 'bot');
+    else if (m.type === 'buttons') bubble(`${m.body}\n\n[ ${m.buttons.map((b) => b.title).join(' ] [ ')} ]`, 'bot');
+    else bubble(m.body, 'bot');
+  }
+};
+
+async function loadSettings() {
+  const b = await api('/branch');
+  const form = $('#branchForm');
+  for (const k of ['name', 'legalName', 'document', 'managerPhone']) form.elements[k].value = b[k] ?? '';
+  const events = await api('/events?status=FAILED');
+  $('#events').innerHTML = events.map((ev) => `<tr><td>${new Date(ev.createdAt).toLocaleString('pt-BR')}</td><td>${esc(ev.phone)}</td><td>${esc(ev.text)}</td><td>${esc(ev.error)}</td><td><button class="btn" data-retry="${ev.id}">Reprocessar</button></td></tr>`).join('') || '<tr><td colspan="5" class="muted">Nenhuma.</td></tr>';
+}
+$('#branchForm').onsubmit = async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  await api('/branch', { method: 'PUT', body: JSON.stringify(Object.fromEntries([...f].map(([k, v]) => [k, v || (k === 'name' ? undefined : null)]))) });
+  toast('Filial salva');
+};
+$('#events').onclick = async (e) => { const id = e.target.dataset.retry; if (!id) return; await api(`/events/${id}/retry`, { method: 'POST', body: '{}' }); toast('Reenviado para a fila'); loadSettings(); };
+
+token ? init().catch(showLogin) : showLogin();
+</script>
+</body>
+</html>
