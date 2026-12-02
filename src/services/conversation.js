@@ -14,6 +14,12 @@ export async function handleMessage(ctx, { phone, text, contactName, eventId }) 
   const { prisma, whatsapp, interpreter } = ctx;
   const { branch, customer, cart } = await getConversation(prisma, phone, contactName);
   const reply = (body) => whatsapp.sendText(phone, body);
+
+  // Reprocessamento: o que já alterou dados não é refeito, apenas respondido de novo.
+  const event = await prisma.messageEvent.findUnique({ where: { providerMessageId: eventId }, select: { reply: true } });
+  if (event?.reply) return reply(event.reply);
+  const confirmed = await prisma.order.findUnique({ where: { idempotencyKey: `confirm-${eventId}` }, select: { id: true } });
+  if (confirmed) return fulfillOrder(ctx, confirmed.id);
   const catalog = await listCatalog(prisma, branch.warehouse.id);
 
   // --- Aguardando CPF/CNPJ ---
@@ -39,9 +45,11 @@ export async function handleMessage(ctx, { phone, text, contactName, eventId }) 
       return reply(msg.cartText(cartTotals(await loadCart(prisma, cart.id))));
     }
     if (intent === 'cancel') {
-      await prisma.cartItem.deleteMany({ where: { cartId: cart.id } });
-      await prisma.cart.update({ where: { id: cart.id }, data: { state: 'IDLE' } });
-      return reply('Pedido cancelado e carrinho esvaziado. Quando quiser, é só chamar. 👋');
+      return applyAndReply(ctx, { phone, eventId }, async (tx) => {
+        await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
+        await tx.cart.update({ where: { id: cart.id }, data: { state: 'IDLE' } });
+        return 'Pedido cancelado e carrinho esvaziado. Quando quiser, é só chamar. 👋';
+      });
     }
     if (intent !== 'add' && intent !== 'remove') {
       return whatsapp.sendButtons(phone, 'Responda *Confirmar*, *Editar* ou *Cancelar*.', msg.confirmButtons);
@@ -50,8 +58,10 @@ export async function handleMessage(ctx, { phone, text, contactName, eventId }) 
 
   if (cart.state === 'AWAITING_DOCUMENT') {
     if (intent === 'cancel') {
-      await prisma.cart.update({ where: { id: cart.id }, data: { state: 'IDLE' } });
-      return reply('Tudo bem, voltamos ao carrinho. Envie *3* quando quiser finalizar.');
+      return applyAndReply(ctx, { phone, eventId }, async (tx) => {
+        await tx.cart.update({ where: { id: cart.id }, data: { state: 'IDLE' } });
+        return 'Tudo bem, voltamos ao carrinho. Envie *3* quando quiser finalizar.';
+      });
     }
     if (intent !== 'add' && intent !== 'remove' && intent !== 'catalog' && intent !== 'cart') return reply(msg.askDocument());
   }
@@ -66,9 +76,9 @@ export async function handleMessage(ctx, { phone, text, contactName, eventId }) 
     case 'cart':
       return reply(msg.cartText(cartTotals(await loadCart(prisma, cart.id))));
     case 'add':
-      return handleAdd(ctx, { phone, cartId: cart.id, items, catalog });
+      return handleAdd(ctx, { phone, eventId, cartId: cart.id, items, catalog });
     case 'remove':
-      return handleRemove(ctx, { phone, cartId: cart.id, items, catalog });
+      return handleRemove(ctx, { phone, eventId, cartId: cart.id, items, catalog });
     case 'checkout':
       return startCheckout(ctx, { phone, cart, customer, catalog });
     case 'confirm':
@@ -76,7 +86,7 @@ export async function handleMessage(ctx, { phone, text, contactName, eventId }) 
     case 'status':
       return handleStatus(ctx, { phone, customerId: customer.id });
     case 'cancel':
-      return handleCancelPending(ctx, { phone, customerId: customer.id });
+      return handleCancelPending(ctx, { phone, eventId, customerId: customer.id });
     case 'edit':
       return reply(msg.cartText(cartTotals(await loadCart(prisma, cart.id))));
     default:
@@ -84,9 +94,23 @@ export async function handleMessage(ctx, { phone, text, contactName, eventId }) 
   }
 }
 
-async function handleAdd(ctx, { phone, cartId, items, catalog }) {
-  const { prisma, whatsapp } = ctx;
+/** Guarda a resposta no evento de origem, para o reprocessamento só reenviá-la. */
+const saveReply = (db, eventId, body) => db.messageEvent.updateMany({ where: { providerMessageId: eventId }, data: { reply: body } });
+
+/** Altera os dados e grava a resposta na mesma transação; o envio acontece depois. */
+async function applyAndReply(ctx, { phone, eventId }, change) {
+  const body = await ctx.prisma.$transaction(async (tx) => {
+    const text = await change(tx);
+    await saveReply(tx, eventId, text);
+    return text;
+  });
+  return ctx.whatsapp.sendText(phone, body);
+}
+
+async function handleAdd(ctx, { phone, eventId, cartId, items, catalog }) {
+  const { whatsapp } = ctx;
   if (!items.length) return whatsapp.sendText(phone, 'Qual produto e quantidade? Ex.: "2 refrigerantes". Envie *1* para ver o catálogo.');
+  return applyAndReply(ctx, { phone, eventId }, async (tx) => {
   const notes = [];
   for (const item of items) {
     const match = matchProduct(item.product, catalog);
@@ -100,7 +124,7 @@ async function handleAdd(ctx, { phone, cartId, items, catalog }) {
     }
     const product = match.product;
     try {
-      const qty = await addToCart(prisma, { cartId, product, quantity: item.quantity });
+      const qty = await addToCart(tx, { cartId, product, quantity: item.quantity });
       notes.push(`✅ ${item.quantity}x ${product.name} adicionado (total no carrinho: ${qty}).`);
     } catch (err) {
       if (err instanceof DomainError && err.code === 'OUT_OF_STOCK') {
@@ -111,17 +135,19 @@ async function handleAdd(ctx, { phone, cartId, items, catalog }) {
       } else throw err;
     }
   }
-  const totals = cartTotals(await loadCart(prisma, cartId));
+  const totals = cartTotals(await loadCart(tx, cartId));
   const footer = totals.lines.length ? `\n\n🛒 Total atual: *${formatBRL(totals.totalCents)}*. Envie mais itens, *2* para ver o carrinho ou *3* para finalizar.` : '';
-  return whatsapp.sendText(phone, notes.join('\n') + footer);
+  return notes.join('\n') + footer;
+  });
 }
 
-async function handleRemove(ctx, { phone, cartId, items, catalog }) {
+async function handleRemove(ctx, { phone, eventId, cartId, items, catalog }) {
   const { prisma, whatsapp } = ctx;
   const cart = await loadCart(prisma, cartId);
   if (!cart.items.length) return whatsapp.sendText(phone, msg.cartText(cartTotals(cart)));
   if (!items.length) return whatsapp.sendText(phone, `Qual item deseja remover?\n\n${msg.cartText(cartTotals(cart))}`);
   const inCart = cart.items.map((i) => ({ ...i.product, available: Infinity }));
+  return applyAndReply(ctx, { phone, eventId }, async (tx) => {
   const notes = [];
   for (const item of items) {
     const match = matchProduct(item.product, inCart) ?? matchProduct(item.product, catalog);
@@ -131,11 +157,12 @@ async function handleRemove(ctx, { phone, cartId, items, catalog }) {
     }
     // "remover coca" tira tudo; "remover 1 coca" tira só a quantidade informada.
     const quantity = item.explicitQuantity ? item.quantity : null;
-    const left = await removeFromCart(prisma, { cartId, productId: match.product.id, quantity });
+    const left = await removeFromCart(tx, { cartId, productId: match.product.id, quantity });
     if (left === null) notes.push(`${match.product.name} não está no carrinho.`);
     else notes.push(left > 0 ? `➖ ${match.product.name}: agora ${left} no carrinho.` : `🗑️ ${match.product.name} removido.`);
   }
-  return whatsapp.sendText(phone, `${notes.join('\n')}\n\n${msg.cartText(cartTotals(await loadCart(prisma, cartId)))}`);
+  return `${notes.join('\n')}\n\n${msg.cartText(cartTotals(await loadCart(tx, cartId)))}`;
+  });
 }
 
 async function startCheckout(ctx, { phone, cart, customer, catalog }) {
@@ -156,11 +183,11 @@ async function startCheckout(ctx, { phone, cart, customer, catalog }) {
   return showSummary(ctx, { phone, cartId: cart.id });
 }
 
-async function showSummary(ctx, { phone, cartId }) {
+async function showSummary(ctx, { phone, cartId, notice = '' }) {
   const { prisma, whatsapp } = ctx;
   const totals = cartTotals(await loadCart(prisma, cartId));
-  await prisma.cart.update({ where: { id: cartId }, data: { state: 'AWAITING_CONFIRMATION' } });
-  return whatsapp.sendButtons(phone, msg.summaryText(totals), msg.confirmButtons);
+  await prisma.cart.update({ where: { id: cartId }, data: { state: 'AWAITING_CONFIRMATION', summaryTotalCents: totals.totalCents } });
+  return whatsapp.sendButtons(phone, notice + msg.summaryText(totals), msg.confirmButtons);
 }
 
 async function confirmOrder(ctx, { phone, cart, eventId }) {
@@ -174,6 +201,7 @@ async function confirmOrder(ctx, { phone, cart, eventId }) {
     await prisma.cart.update({ where: { id: cart.id }, data: { state: 'IDLE' } });
     if (err.code === 'OUT_OF_STOCK') return whatsapp.sendText(phone, `⚠️ Estoque insuficiente para: ${err.details.items.join(', ')}. Ajuste o carrinho (envie *2*) e finalize de novo.`);
     if (err.code === 'PRODUCT_UNAVAILABLE') return whatsapp.sendText(phone, `⚠️ Indisponível agora: ${err.details.items.join(', ')}. Remova do carrinho e finalize de novo.`);
+    if (err.code === 'PRICE_CHANGED') return showSummary(ctx, { phone, cartId: cart.id, notice: '⚠️ Os preços mudaram. Confira de novo:\n\n' });
     if (err.code === 'EMPTY_CART') return whatsapp.sendText(phone, 'Seu carrinho está vazio. Envie *1* para ver o catálogo.');
     if (err.code === 'BELOW_MINIMUM') return whatsapp.sendText(phone, `O valor mínimo para Pix é ${formatBRL(PIX_MIN_CENTS)}.`);
     throw err;
@@ -187,16 +215,21 @@ async function handleStatus(ctx, { phone, customerId }) {
   return whatsapp.sendText(phone, orders.map(msg.orderStatusText).join('\n\n'));
 }
 
-async function handleCancelPending(ctx, { phone, customerId }) {
+async function handleCancelPending(ctx, { phone, eventId, customerId }) {
   const { prisma, whatsapp } = ctx;
   const pending = await prisma.order.findFirst({ where: { customerId, status: 'AGUARDANDO_PAGAMENTO' }, orderBy: { createdAt: 'desc' } });
   if (!pending) return whatsapp.sendText(phone, 'Não há pedido aguardando pagamento para cancelar.');
   try {
     const { order } = await cancelOrder(ctx, pending.id, 'Cancelado pelo cliente');
-    return whatsapp.sendText(phone, `Pedido nº ${order.number} cancelado. ❌`);
+    const body = `Pedido nº ${order.number} cancelado. ❌`;
+    await saveReply(prisma, eventId, body);
+    return whatsapp.sendText(phone, body);
   } catch (err) {
     if (err instanceof DomainError && err.code === 'ALREADY_PAID') {
       return whatsapp.sendText(phone, 'O pagamento desse pedido já foi identificado, então ele não pode mais ser cancelado por aqui. Fale com a loja.');
+    }
+    if (err instanceof DomainError && err.code === 'CANCEL_FAILED') {
+      return whatsapp.sendText(phone, 'Não consegui cancelar a cobrança no banco agora. Tente de novo em alguns minutos.');
     }
     throw err;
   }

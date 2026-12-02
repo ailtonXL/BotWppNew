@@ -55,7 +55,8 @@ export function buildInvoiceBody({ order, customer, document, expirationMinutes,
         amount: order.totalCents,
       },
     ],
-    payment_terms: { due_date: due.toISOString().slice(0, 10) },
+    // A Cora aceita só a data; a validade em minutos é aplicada pelo bot (cancelamento).
+    payment_terms: { due_date: due.toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' }) },
     payment_forms: ['PIX'],
   };
 }
@@ -109,9 +110,15 @@ export function createCoraProvider({ env, clientId, cert, key }, { logger, reque
     return token;
   }
 
-  async function authed(method, path, opts = {}) {
+  async function authed(method, path, opts = {}, retried = false) {
     const t = await getToken();
-    return httpCall(method, path, { ...opts, headers: { ...(opts.headers ?? {}), Authorization: `Bearer ${t}` } });
+    try {
+      return await httpCall(method, path, { ...opts, headers: { ...(opts.headers ?? {}), Authorization: `Bearer ${t}` } });
+    } catch (err) {
+      if (err.status !== 401 || retried) throw err;
+      token = null; // token revogado antes do prazo: pede outro e repete uma vez
+      return authed(method, path, opts, true);
+    }
   }
 
   return {

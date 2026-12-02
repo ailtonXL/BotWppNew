@@ -144,7 +144,7 @@ async function api(path, opts = {}) {
   const res = await fetch('/api/admin' + path, { ...opts, headers: { Authorization: 'Bearer ' + token, ...(opts.body ? { 'Content-Type': 'application/json' } : {}) } });
   if (res.status === 401) { showLogin(); throw new Error('Não autorizado'); }
   const data = res.headers.get('content-type')?.includes('json') ? await res.json() : res;
-  if (!res.ok) { const m = data.message || data.error || 'Erro'; toast(m); throw new Error(m); }
+  if (!res.ok) { const m = data.message || data.error || 'Erro'; toast(m); throw Object.assign(new Error(m), { code: data.error }); }
   return data;
 }
 
@@ -156,7 +156,12 @@ function showTab(name) {
   ({ orders: loadOrders, products: loadProducts, settings: loadSettings, simulator: () => {} })[name]();
 }
 
-$('#loginBtn').onclick = async () => { token = $('#token').value.trim(); try { sessionStorage.setItem('botwpp-token', token); } catch {} await init(); };
+$('#loginBtn').onclick = async () => {
+  token = $('#token').value.trim();
+  try { sessionStorage.setItem('botwpp-token', token); } catch {}
+  try { await init(); } catch (err) { toast(err.message === 'Não autorizado' ? 'Token incorreto. Confira a variável ADMIN_TOKEN.' : err.message); }
+};
+$('#token').onkeydown = (e) => { if (e.key === 'Enter') $('#loginBtn').click(); };
 document.querySelectorAll('#tabs button').forEach((b) => (b.onclick = () => showTab(b.dataset.tab)));
 
 async function init() {
@@ -181,6 +186,7 @@ async function loadOrders() {
       if (providers.pix === 'fake') actions.push(`<button class="btn" data-pay="${o.id}">Simular pagamento</button>`);
       actions.push(`<button class="btn danger" data-cancel="${o.id}">Cancelar</button>`);
     }
+    if (o.status === 'FALHA_PAGAMENTO') actions.push(`<button class="btn danger" data-cancel="${o.id}">Cancelar</button>`);
     if (o.status === 'PAGO') actions.push(`<button class="btn" data-status="EM_PROCESSAMENTO" data-id="${o.id}">Em processamento</button>`);
     if (o.status === 'PAGO' || o.status === 'EM_PROCESSAMENTO') actions.push(`<button class="btn primary" data-status="CONCLUIDO" data-id="${o.id}">Concluir</button>`);
     return `<tr><td>${o.number}</td><td>${new Date(o.createdAt).toLocaleString('pt-BR')}</td>
@@ -197,7 +203,13 @@ $('#orders').onclick = async (e) => {
   if (b.dataset.pdf) { const res = await api(`/orders/${b.dataset.pdf}/pdf`); const url = URL.createObjectURL(await res.blob()); window.open(url, '_blank'); return; }
   if (b.dataset.check) { const r = await api(`/orders/${b.dataset.check}/check-payment`, { method: 'POST', body: '{}' }); toast('Status: ' + r.status); }
   if (b.dataset.pay) { const r = await api(`/simulate/pay/${b.dataset.pay}`, { method: 'POST', body: '{}' }); toast('Pagamento: ' + r.status); }
-  if (b.dataset.cancel) { const reason = prompt('Motivo do cancelamento (opcional):'); if (reason === null) return; await api(`/orders/${b.dataset.cancel}/cancel`, { method: 'POST', body: JSON.stringify({ reason }) }); toast('Pedido cancelado'); }
+  if (b.dataset.cancel) { const reason = prompt('Motivo do cancelamento (opcional):'); if (reason === null) return; const cancel = (force) => api(`/orders/${b.dataset.cancel}/cancel`, { method: 'POST', body: JSON.stringify({ reason, force }) });
+    try { await cancel(false); } catch (err) {
+      if (!['CANCEL_FAILED', 'ALREADY_PAID'].includes(err.code)) throw err;
+      if (!confirm(`${err.message}\n\nCancelar mesmo assim, sem a confirmação do banco? Se houver dinheiro recebido, a devolução é manual.`)) return;
+      await cancel(true);
+    }
+    toast('Pedido cancelado'); }
   if (b.dataset.status) { await api(`/orders/${b.dataset.id}/status`, { method: 'POST', body: JSON.stringify({ status: b.dataset.status }) }); toast('Status atualizado'); }
   loadOrders();
 };
@@ -216,7 +228,12 @@ $('#products').onclick = async (e) => {
   if (!e.target.matches('[data-save]')) return;
   const tr = e.target.closest('tr');
   const v = (f) => tr.querySelector(`[data-f=${f}]`);
-  await api('/products/' + tr.dataset.id, { method: 'PATCH', body: JSON.stringify({ price: v('price').value, stock: Number(v('stock').value), active: v('active').checked }) });
+  // Envia só o que foi editado: o estoque na tela pode estar desatualizado por vendas.
+  const body = {};
+  if (v('price').value !== v('price').defaultValue) body.price = v('price').value;
+  if (v('stock').value !== v('stock').defaultValue) body.stock = Number(v('stock').value);
+  if (v('active').checked !== v('active').defaultChecked) body.active = v('active').checked;
+  await api('/products/' + tr.dataset.id, { method: 'PATCH', body: JSON.stringify(body) });
   toast('Produto salvo'); loadProducts();
 };
 $('#productForm').onsubmit = async (e) => {

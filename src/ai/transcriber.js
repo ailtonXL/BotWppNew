@@ -16,6 +16,7 @@ export function createTranscriber({ apiKey, model } = {}, { fetchImpl = fetch } 
         method: 'POST',
         headers: { Authorization: `Bearer ${apiKey}` },
         body: form,
+        signal: AbortSignal.timeout(60_000),
       });
       if (!res.ok) throw new Error(`Transcrição falhou: HTTP ${res.status}`);
       const data = await res.json();

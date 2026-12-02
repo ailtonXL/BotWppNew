@@ -31,6 +31,7 @@ export async function createOrderFromCart(prisma, { cartId, idempotencyKey }) {
 
       const inactive = lines.filter((l) => !l.active);
       if (inactive.length) throw new DomainError('PRODUCT_UNAVAILABLE', 'Produto indisponível', { items: inactive.map((l) => l.name) });
+      if (cart.summaryTotalCents !== null && cart.summaryTotalCents !== totalCents) throw new DomainError('PRICE_CHANGED', 'O preço mudou desde o resumo');
       if (totalCents < PIX_MIN_CENTS) throw new DomainError('BELOW_MINIMUM', 'Valor abaixo do mínimo para Pix', { minCents: PIX_MIN_CENTS });
 
       // Reserva condicional: só atualiza se ainda houver saldo disponível.
@@ -63,7 +64,7 @@ export async function createOrderFromCart(prisma, { cartId, idempotencyKey }) {
         include: orderInclude,
       });
       await tx.cartItem.deleteMany({ where: { cartId } });
-      await tx.cart.update({ where: { id: cartId }, data: { state: 'IDLE' } });
+      await tx.cart.update({ where: { id: cartId }, data: { state: 'IDLE', summaryTotalCents: null } });
       return { order, created: true };
     });
   } catch (err) {
@@ -85,56 +86,79 @@ async function releaseReservation(tx, order) {
   }
 }
 
+const CANCELLABLE = ['RASCUNHO', 'AGUARDANDO_PAGAMENTO', 'FALHA_PAGAMENTO'];
+
+/** Trava a linha do pedido até o fim da transação (serializa cancelamento, cobrança e pagamento). */
+export const lockOrder = (tx, orderId) => tx.$queryRaw`SELECT id FROM orders WHERE id = ${orderId} FOR UPDATE`;
+
+/** Cancela a cobrança no provedor. Só retorna quando o cancelamento está garantido. */
+async function cancelAtProvider({ pix, logger }, chargeId) {
+  try {
+    const remote = await pix.getCharge(chargeId);
+    if (remote.status === 'PAGO') throw new DomainError('ALREADY_PAID', 'Pagamento já confirmado');
+    if (remote.status !== 'CANCELADO') await pix.cancelCharge(chargeId);
+  } catch (err) {
+    if (err instanceof DomainError) throw err;
+    logger?.warn({ err: err.message }, 'falha ao cancelar cobrança no provedor');
+    throw new DomainError('CANCEL_FAILED', 'Não foi possível cancelar a cobrança no banco. Tente novamente.');
+  }
+}
+
 /**
  * Cancela um pedido aguardando pagamento: cancela a cobrança (se houver),
  * libera o estoque reservado e muda o status. Idempotente.
+ * Se o provedor não confirmar o cancelamento, nada muda (o dinheiro ainda pode entrar).
+ * `force` ignora o provedor e é reservado à decisão manual pelo painel.
  */
-export async function cancelOrder(ctx, orderId, reason = 'Cancelado pelo cliente', { paymentStatus = 'CANCELADO' } = {}) {
-  const { prisma, pix, logger } = ctx;
+export async function cancelOrder(ctx, orderId, reason = 'Cancelado pelo cliente', { paymentStatus = 'CANCELADO', force = false } = {}) {
+  const { prisma } = ctx;
   const order = await getOrder(prisma, orderId);
   if (!order) throw new DomainError('NOT_FOUND', 'Pedido não encontrado');
   if (order.status === 'CANCELADO') return { order, changed: false };
-  if (!['RASCUNHO', 'AGUARDANDO_PAGAMENTO', 'FALHA_PAGAMENTO'].includes(order.status)) {
+  if (!CANCELLABLE.includes(order.status)) {
     throw new DomainError('CANNOT_CANCEL', 'Pedido já pago não pode ser cancelado pelo bot');
   }
 
-  if (order.payment?.providerChargeId && order.payment.status === 'PENDENTE') {
-    // Antes de cancelar, confere se o cliente já pagou.
-    try {
-      const remote = await pix.getCharge(order.payment.providerChargeId);
-      if (remote.status === 'PAGO') throw new DomainError('ALREADY_PAID', 'Pagamento já confirmado');
-      await pix.cancelCharge(order.payment.providerChargeId);
-    } catch (err) {
-      if (err instanceof DomainError) throw err;
-      logger?.warn({ orderId, err: err.message }, 'falha ao cancelar cobrança no provedor');
-    }
-  }
+  const chargeId = order.payment?.status === 'PENDENTE' ? order.payment.providerChargeId : null;
+  if (chargeId && !force) await cancelAtProvider(ctx, chargeId);
 
   const updated = await prisma.$transaction(async (tx) => {
     const changed = await tx.order.updateMany({
-      where: { id: orderId, status: { in: ['RASCUNHO', 'AGUARDANDO_PAGAMENTO', 'FALHA_PAGAMENTO'] } },
+      where: { id: orderId, status: { in: CANCELLABLE } },
       data: { status: 'CANCELADO', cancelledAt: new Date(), cancelReason: reason },
     });
     if (changed.count !== 1) return null;
     await releaseReservation(tx, order);
-    if (order.payment) {
-      await tx.payment.update({ where: { id: order.payment.id }, data: { status: paymentStatus } });
+    const payment = await tx.payment.findUnique({ where: { orderId } });
+    // Uma cobrança anexada depois da leitura acima continua PENDENTE: o worker a cancela.
+    const unseenCharge = payment?.status === 'PENDENTE' && payment.providerChargeId && payment.providerChargeId !== chargeId;
+    if (payment && payment.status !== 'PAGO' && !unseenCharge) {
+      await tx.payment.update({ where: { id: payment.id }, data: { status: paymentStatus } });
     }
     return tx.order.findUnique({ where: { id: orderId }, include: orderInclude });
   });
   return { order: updated ?? (await getOrder(prisma, orderId)), changed: Boolean(updated) };
 }
 
-/** Confirma o pagamento: baixa o estoque reservado e marca pedido/cobrança como pagos. Idempotente. */
+/**
+ * Confirma o pagamento: baixa o estoque reservado e marca pedido/cobrança como pagos. Idempotente.
+ * Se o pedido já não aguarda pagamento, registra só o pagamento e devolve `late: true`.
+ */
 export async function markOrderPaid(prisma, paymentId) {
   return prisma.$transaction(async (tx) => {
+    const payment = await tx.payment.findUnique({ where: { id: paymentId } });
+    if (!payment) return null;
+    await lockOrder(tx, payment.orderId);
     const changed = await tx.payment.updateMany({
       where: { id: paymentId, status: 'PENDENTE' },
       data: { status: 'PAGO', paidAt: new Date() },
     });
     if (changed.count !== 1) return null;
-    const payment = await tx.payment.findUnique({ where: { id: paymentId } });
-    const order = await tx.order.findUnique({ where: { id: payment.orderId }, include: { items: true } });
+    const order = await tx.order.findUnique({ where: { id: payment.orderId }, include: orderInclude });
+    if (order.status !== 'AGUARDANDO_PAGAMENTO') {
+      await tx.payment.update({ where: { id: paymentId }, data: { lastError: 'Pago após o cancelamento do pedido: devolver o valor' } });
+      return { ...order, late: true };
+    }
     for (const item of order.items) {
       await tx.$executeRaw`
         UPDATE stock_items

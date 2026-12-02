@@ -100,6 +100,8 @@ model Cart {
   customerId String            @unique @map("customer_id")
   branchId   String            @map("branch_id")
   state      ConversationState @default(IDLE)
+  /// Total mostrado no último resumo; a confirmação é recusada se o preço mudar.
+  summaryTotalCents Int?       @map("summary_total_cents")
   updatedAt  DateTime          @updatedAt @map("updated_at")
   customer   Customer          @relation(fields: [customerId], references: [id])
   branch     Branch            @relation(fields: [branchId], references: [id])
@@ -142,6 +144,8 @@ model Order {
   idempotencyKey String     @unique @map("idempotency_key")
   pdfSentAt     DateTime?   @map("pdf_sent_at")
   paidAt        DateTime?   @map("paid_at")
+  paidNotifiedAt    DateTime? @map("paid_notified_at")
+  managerNotifiedAt DateTime? @map("manager_notified_at")
   cancelledAt   DateTime?   @map("cancelled_at")
   cancelReason  String?     @map("cancel_reason")
   createdAt     DateTime    @default(now()) @map("created_at")
@@ -225,6 +229,10 @@ model MessageEvent {
   status            EventStatus @default(PENDING)
   attempts          Int         @default(0)
   error             String?
+  /// Resposta de uma mensagem que já alterou dados: reprocessar só reenvia.
+  reply             String?
+  nextAttemptAt     DateTime?   @map("next_attempt_at")
+  claimedAt         DateTime?   @map("claimed_at")
   createdAt         DateTime    @default(now()) @map("created_at")
   processedAt       DateTime?   @map("processed_at")
 

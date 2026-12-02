@@ -1,5 +1,12 @@
 import { drainInbox, requeueStale } from './services/inbox.js';
-import { checkPayment, fulfillOrder } from './services/fulfillment.js';
+import { checkPayment, fulfillOrder, notifyPaid } from './services/fulfillment.js';
+import { getOrder } from './services/orders.js';
+
+/** Espera crescente entre tentativas de gerar o Pix: imediata, 1, 2 e 4 minutos. */
+function waitingBackoff(payment) {
+  if (!payment || payment.providerChargeId || payment.attempts < 2) return false;
+  return Date.now() - payment.updatedAt.getTime() < 2 ** (payment.attempts - 2) * 60_000;
+}
 
 /** Reenvia PDF/Pix de pedidos que falharam no meio do caminho. */
 export async function retryFulfillment(ctx) {
@@ -9,16 +16,34 @@ export async function retryFulfillment(ctx) {
       createdAt: { lt: new Date(Date.now() - 10_000) },
       OR: [{ pdfSentAt: null }, { payment: null }, { payment: { status: 'PENDENTE', pixSentAt: null } }],
     },
-    select: { id: true },
-    take: 20,
+    select: { id: true, payment: true },
+    orderBy: { createdAt: 'asc' },
+    take: 200,
   });
-  for (const o of pending) {
+  const due = pending.filter((o) => !waitingBackoff(o.payment));
+  for (const o of due) {
     try {
       await fulfillOrder(ctx, o.id);
     } catch (err) {
       ctx.logger.error({ orderId: o.id, err: err.message }, 'falha ao retomar pedido');
     }
   }
+  return due.length;
+}
+
+/** Reenvia avisos de pagamento que falharam (últimas 24 h). */
+export async function retryNotifications(ctx) {
+  const now = Date.now();
+  const pending = await ctx.prisma.order.findMany({
+    where: {
+      status: { in: ['PAGO', 'EM_PROCESSAMENTO', 'CONCLUIDO'] },
+      paidAt: { gt: new Date(now - 24 * 3600_000), lt: new Date(now - 60_000) },
+      OR: [{ paidNotifiedAt: null }, { managerNotifiedAt: null }],
+    },
+    select: { id: true },
+    take: 50,
+  });
+  for (const o of pending) await notifyPaid(ctx, await getOrder(ctx.prisma, o.id));
   return pending.length;
 }
 
@@ -57,6 +82,7 @@ export function startWorker(ctx) {
         lastPoll = Date.now();
         await retryFulfillment(ctx);
         await pollPayments(ctx);
+        await retryNotifications(ctx);
       }
     } catch (err) {
       logger.error({ err: err.message }, 'erro no worker');

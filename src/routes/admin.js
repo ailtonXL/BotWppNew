@@ -12,7 +12,14 @@ const ProductInput = z.object({
   code: z.string().trim().min(1).max(20).transform((s) => s.toUpperCase()),
   name: z.string().trim().min(1).max(120),
   description: z.string().trim().max(300).optional().nullable(),
-  price: z.union([z.number().positive(), z.string().min(1)]).transform((v) => toCents(v)).pipe(z.number().int().positive()),
+  price: z.union([z.number().positive(), z.string().min(1)]).transform((v, c) => {
+    try {
+      return toCents(v);
+    } catch (err) {
+      c.addIssue({ code: 'custom', message: err.message });
+      return z.NEVER;
+    }
+  }).pipe(z.number().int().positive()),
   active: z.boolean().optional(),
   aliases: z.array(z.string().trim().min(1)).max(20).optional(),
   stock: z.number().int().min(0).optional(),
@@ -99,29 +106,32 @@ export async function adminRoutes(app, { ctx }) {
   app.patch('/products/:id', async (req) => {
     const { stock, price, ...rest } = ProductInput.partial().parse(req.body);
     const data = { ...rest, ...(price !== undefined ? { priceCents: price } : {}) };
-    const product = await prisma.product.update({ where: { id: req.params.id }, data }).catch(() => {
-      throw new DomainError('NOT_FOUND', 'Produto não encontrado');
+    // Preço e estoque entram juntos: se o estoque for recusado, nada é salvo.
+    return prisma.$transaction(async (tx) => {
+      const product = await tx.product.update({ where: { id: req.params.id }, data }).catch((err) => {
+        if (err.code === 'P2025') throw new DomainError('NOT_FOUND', 'Produto não encontrado');
+        if (err.code === 'P2002') throw new DomainError('DUPLICATE_CODE', 'Já existe um produto com esse código');
+        throw err;
+      });
+      if (stock !== undefined) await setStock(tx, req.params.id, stock);
+      return product;
     });
-    if (stock !== undefined) await setStock(req.params.id, stock);
-    return product;
   });
 
-  async function setStock(productId, quantity) {
-    const branch = await getDefaultBranch(prisma);
-    const current = await prisma.stockItem.findUnique({ where: { warehouseId_productId: { warehouseId: branch.warehouse.id, productId } } });
-    if (current && quantity < current.reserved) {
-      throw new DomainError('BELOW_RESERVED', `Há ${current.reserved} unidade(s) reservada(s) em pedidos aguardando pagamento`);
-    }
-    return prisma.stockItem.upsert({
-      where: { warehouseId_productId: { warehouseId: branch.warehouse.id, productId } },
-      update: { quantity },
-      create: { warehouseId: branch.warehouse.id, productId, quantity },
-    });
+  async function setStock(db, productId, quantity) {
+    const branch = await getDefaultBranch(db);
+    const key = { warehouseId: branch.warehouse.id, productId };
+    // Atualização condicional: nunca deixa o saldo abaixo do que está reservado.
+    const changed = await db.stockItem.updateMany({ where: { ...key, reserved: { lte: quantity } }, data: { quantity } });
+    const current = await db.stockItem.findUnique({ where: { warehouseId_productId: key } });
+    if (!current) return db.stockItem.create({ data: { ...key, quantity } });
+    if (!changed.count) throw new DomainError('BELOW_RESERVED', `Há ${current.reserved} unidade(s) reservada(s) em pedidos aguardando pagamento`);
+    return current;
   }
 
   app.put('/products/:id/stock', async (req) => {
     const { quantity } = z.object({ quantity: z.number().int().min(0) }).parse(req.body);
-    return setStock(req.params.id, quantity);
+    return setStock(prisma, req.params.id, quantity);
   });
 
   // ----- Pedidos -----
@@ -157,8 +167,8 @@ export async function adminRoutes(app, { ctx }) {
   });
 
   app.post('/orders/:id/cancel', async (req) => {
-    const { reason } = z.object({ reason: z.string().max(200).optional() }).parse(req.body ?? {});
-    const { order, changed } = await cancelOrder(ctx, req.params.id, reason || 'Cancelado pela loja');
+    const { reason, force } = z.object({ reason: z.string().max(200).optional(), force: z.boolean().optional() }).parse(req.body ?? {});
+    const { order, changed } = await cancelOrder(ctx, req.params.id, reason || 'Cancelado pela loja', { force });
     if (changed) await whatsapp.sendText(order.customer.phone, `Seu pedido nº ${order.number} foi cancelado pela loja.${reason ? ` Motivo: ${reason}` : ''}`).catch(() => {});
     return order;
   });
@@ -175,7 +185,7 @@ export async function adminRoutes(app, { ctx }) {
   });
 
   app.post('/events/:id/retry', async (req) => {
-    return prisma.messageEvent.update({ where: { id: req.params.id }, data: { status: 'PENDING', attempts: 0 } });
+    return prisma.messageEvent.update({ where: { id: req.params.id }, data: { status: 'PENDING', attempts: 0, nextAttemptAt: null } });
   });
 
   // ----- Simulador (somente com provedores "fake") -----

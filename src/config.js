@@ -68,6 +68,7 @@ export function loadConfig(env = process.env) {
   if (c.NODE_ENV === 'production') {
     if (c.WHATSAPP_PROVIDER === 'fake') throw new Error('Em produção use WHATSAPP_PROVIDER=meta');
     if (c.PIX_PROVIDER === 'fake') throw new Error('Em produção use PIX_PROVIDER=cora');
+    if (!c.CORA_WEBHOOK_TOKEN) throw new Error('CORA_WEBHOOK_TOKEN é obrigatório em produção');
   }
 
   return {

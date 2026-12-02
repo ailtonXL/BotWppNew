@@ -11,12 +11,14 @@ export class WhatsAppError extends Error {
   }
 }
 
+const TIMEOUT_MS = 15_000;
+
 export function createMetaWhatsApp({ token, phoneNumberId, apiVersion, managerTemplate, templateLanguage }, { fetchImpl = fetch, logger } = {}) {
   const base = `https://graph.facebook.com/${apiVersion}`;
   const auth = { Authorization: `Bearer ${token}` };
 
   async function call(path, init) {
-    const res = await fetchImpl(`${base}${path}`, { ...init, headers: { ...auth, ...(init?.headers ?? {}) } });
+    const res = await fetchImpl(`${base}${path}`, { signal: AbortSignal.timeout(TIMEOUT_MS), ...init, headers: { ...auth, ...(init?.headers ?? {}) } });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new WhatsAppError(`Meta API ${res.status}: ${body?.error?.message ?? 'erro'}`, res.status, body);
     return body;
@@ -38,11 +40,16 @@ export function createMetaWhatsApp({ token, phoneNumberId, apiVersion, managerTe
       }
     },
     async sendButtons(to, body, buttons) {
+      // O corpo com botões aceita 1024 caracteres: textos maiores vão antes, inteiros.
+      if (body.length > 1024) {
+        await this.sendText(to, body);
+        body = 'Confirma o pedido?';
+      }
       await send(to, {
         type: 'interactive',
         interactive: {
           type: 'button',
-          body: { text: body.slice(0, 1024) },
+          body: { text: body },
           action: { buttons: buttons.slice(0, 3).map((b) => ({ type: 'reply', reply: { id: b.id, title: b.title.slice(0, 20) } })) },
         },
       });
@@ -73,7 +80,7 @@ export function createMetaWhatsApp({ token, phoneNumberId, apiVersion, managerTe
     },
     async downloadMedia(mediaId) {
       const info = await call(`/${mediaId}`, { method: 'GET' });
-      const res = await fetchImpl(info.url, { headers: auth });
+      const res = await fetchImpl(info.url, { headers: auth, signal: AbortSignal.timeout(TIMEOUT_MS) });
       if (!res.ok) throw new WhatsAppError(`Falha ao baixar mídia: ${res.status}`, res.status);
       return { buffer: Buffer.from(await res.arrayBuffer()), mimeType: info.mime_type ?? 'audio/ogg' };
     },

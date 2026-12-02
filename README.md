@@ -89,7 +89,7 @@ Veja `.env.example`. Principais:
 | `PIX_PROVIDER` | `cora` (real) ou `fake` |
 | `CORA_ENV` | `stage` (homologação) ou `production` |
 | `CORA_CLIENT_ID`, `CORA_CERT`, `CORA_PRIVATE_KEY` | Integração Direta (certificado e chave em PEM ou caminho do arquivo) |
-| `CORA_WEBHOOK_TOKEN` | Segredo exigido em `?token=` no webhook da Cora |
+| `CORA_WEBHOOK_TOKEN` | Segredo exigido em `?token=` no webhook da Cora (obrigatório em produção) |
 | `PIX_EXPIRATION_MINUTES` | Validade da cobrança (padrão 60) |
 | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | IA para frases livres (opcional; padrão `claude-opus-5-5` — troque por `claude-haiku-5-5` para reduzir custo) |
 | `OPENAI_API_KEY`, `TRANSCRIPTION_MODEL` | Transcrição de áudio (opcional) |
